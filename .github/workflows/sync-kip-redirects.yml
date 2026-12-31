@@ -1,0 +1,113 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Sync KIP Redirects
+
+on:
+  schedule:
+    # Run once daily at 06:00 UTC
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      update-existing:
+        description: 'Overwrite existing redirects if Confluence TinyLink changed'
+        default: false
+        type: boolean
+
+concurrency:
+  group: sync-kip-redirects
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    # Avoid running scheduled jobs on personal forks
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'apache/kafka-site'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout markdown branch
+        uses: actions/checkout@v4
+        with:
+          ref: markdown
+          persist-credentials: true
+
+      - name: Run KIP redirect sync
+        id: sync
+        run: |
+          ARGS="--summary-file /tmp/kip-sync-summary.md"
+          if [ "${{ inputs.update-existing }}" = "true" ]; then
+            ARGS="$ARGS --update-existing"
+          fi
+          python3 scripts/sync_kip_redirects.py $ARGS
+          cat /tmp/kip-sync-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+          CHANGED=$(git status --porcelain -uall content/en/kip/ | wc -l | tr -d ' ')
+          echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update pull request
+        if: steps.sync.outputs.changed != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: kip-redirects-sync
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          EXISTING_PR=$(gh pr list \
+            --head "$BRANCH" \
+            --base markdown \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+
+          NEW_KIPS=$(git status --porcelain -uall content/en/kip/ | awk '$1 == "??" { print $2 }' | sed 's|.*/||; s|\.md$||' | sort -n)
+          NEW_COUNT=$(echo "$NEW_KIPS" | sed '/^$/d' | wc -l | tr -d ' ')
+
+          if [ "$NEW_COUNT" -eq 1 ]; then
+            PR_TITLE="MINOR: Add redirect for KIP-${NEW_KIPS}"
+          elif [ "$NEW_COUNT" -gt 1 ]; then
+            PR_TITLE="MINOR: Add ${NEW_COUNT} new KIP redirects"
+          else
+            PR_TITLE="MINOR: Update KIP redirects"
+          fi
+
+          git checkout -B "$BRANCH"
+          git add content/en/kip/
+
+          # Avoid redundant force-pushes when an open sync PR already has the exact same KIP files
+          if [ -n "$EXISTING_PR" ] && git fetch origin "$BRANCH" 2>/dev/null; then
+            if git diff --cached --quiet "origin/${BRANCH}" -- content/en/kip/; then
+              echo "Open PR #${EXISTING_PR} already matches the current Confluence KIP tree; skipping update."
+              exit 0
+            fi
+          fi
+
+          git commit -m "$PR_TITLE"
+          git push --force origin "$BRANCH"
+
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" \
+              --title "$PR_TITLE" \
+              --body-file /tmp/kip-sync-summary.md
+          else
+            gh pr create \
+              --base markdown \
+              --head "$BRANCH" \
+              --title "$PR_TITLE" \
+              --body-file /tmp/kip-sync-summary.md
+          fi
